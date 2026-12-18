@@ -2,7 +2,8 @@
 # Helper for running Gemini Web Proxy in Podman.
 #   ./run-container.sh build | login | start | stop | logs | status
 # Env: GEMINI_HOST_PORT (default 8080, published on 127.0.0.1 only),
-#      GEMINI_IMAGE (default gemini-web-proxy), GEMINI_VOLUME (default gemini-profile)
+#      GEMINI_IMAGE (default gemini-web-proxy), GEMINI_VOLUME (default gemini-profile),
+#      GEMINI_API_TOKEN (optional bearer token), GEMINI_ALLOWED_HOSTS (extra Host names)
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
@@ -30,6 +31,8 @@ case "${1:-}" in
   start)
     podman rm -f "$name" >/dev/null 2>&1 || true
     podman run -d --name "$name" --restart unless-stopped \
+      --cap-drop=ALL --security-opt no-new-privileges \
+      ${GEMINI_API_TOKEN:+-e GEMINI_API_TOKEN} ${GEMINI_ALLOWED_HOSTS:+-e GEMINI_ALLOWED_HOSTS} \
       -v "$volume":/root/.gemini-service \
       -p "127.0.0.1:$port:8080" "$image"
     echo "Started: http://127.0.0.1:$port/v1  (health: curl http://127.0.0.1:$port/health)"

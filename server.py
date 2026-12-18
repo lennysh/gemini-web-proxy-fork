@@ -18,13 +18,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 from playwright.async_api import async_playwright, BrowserContext, Page
-from markdownify import markdownify as md
+from reply_markdown import reply_html_to_markdown
 from conversation_sync import ConversationSync, fingerprint
 from prompt_compaction import compact_tool_definition, compact_system_prompt
+from access_control import AccessControl
 from request_guard import RequestGuard, GuardStopped, upstream_notice
 from static_metadata import outgoing_metadata
 
 app = FastAPI()
+app.add_middleware(AccessControl)
 
 # Service profile
 SERVICE_DIR = Path.home() / ".gemini-service"
@@ -34,6 +36,9 @@ SHOW_BROWSER = os.environ.get("GEMINI_SHOW_BROWSER", "0") == "1"
 CHAT_MODEL = "00bx-gemini-chat"
 TOOLS_MODEL = "00bx-gemini-web"
 MAX_PROMPT_CHARS = 24000
+MAX_TIMEOUT = int(os.environ.get("GEMINI_MAX_TIMEOUT", "600"))
+MAX_SESSIONS = int(os.environ.get("GEMINI_MAX_SESSIONS", "8"))
+CLIENT_ERROR_STATUSES = {400, 401, 403, 404, 413, 422}
 
 # Global state
 context: BrowserContext = None
@@ -61,6 +66,7 @@ class BrowserSession:
     tool_definitions: Dict[str, Dict] = field(default_factory=dict)
     last_response: Optional[str] = None
     repeated_responses: int = 0
+    last_used: float = 0.0
 
 
 browser_sessions: Dict[str, BrowserSession] = {}
@@ -222,6 +228,7 @@ async def session_scope(key: Optional[str]):
         if key is not None:
             browser_sessions[key] = session
     session.users += 1
+    session.last_used = time.monotonic()
     try:
         async with session.lock:
             yield session
@@ -243,6 +250,23 @@ async def page_marker(page: Page) -> tuple:
     return observation["url"], observation["count"], fingerprint(observation["last"])
 
 
+async def evict_idle_sessions() -> None:
+    """Keep at most MAX_SESSIONS Chrome tabs by closing the least recently used idle ones."""
+    while sum(s.page is not None for s in browser_sessions.values()) >= MAX_SESSIONS:
+        idle = [(s.last_used, key) for key, s in browser_sessions.items() if s.page is not None and s.users == 0]
+        if not idle:
+            return  # every open tab is in use; allow a temporary overshoot
+        _, key = min(idle)
+        session = browser_sessions.pop(key)
+        try:
+            if not session.page.is_closed():
+                await session.page.close()
+        except Exception:
+            pass
+        session.page = None
+        print(f"♻️ Closed idle session {key[:8]} (limit {MAX_SESSIONS} open tabs)", flush=True)
+
+
 async def replace_session_page(session: BrowserSession) -> Page:
     session.sync.invalidate()
     session.marker = None
@@ -251,6 +275,7 @@ async def replace_session_page(session: BrowserSession) -> Page:
     if session.page and not session.page.is_closed():
         await session.page.close()
     session.page = None
+    await evict_idle_sessions()
     page = await context.new_page()
     try:
         await page.goto('https://gemini.google.com/app')
@@ -535,8 +560,9 @@ async def send_to_gemini(page: Page, text: str, timeout: Optional[int] = None) -
 async def send_monitored_prompt(page: Page, text: str, timeout: Optional[int] = None) -> str:
     global send_stage, last_ui_probe
     send_stage = "editor"
-    if timeout is None:
+    if timeout is None or timeout < 1:
         timeout = 300  # 5 minute default
+    timeout = min(timeout, MAX_TIMEOUT)
     
     await page.wait_for_selector('rich-textarea', timeout=10000)
     input_div = await page.wait_for_selector('rich-textarea .ql-editor', timeout=10000)
@@ -593,15 +619,19 @@ async def send_monitored_prompt(page: Page, text: str, timeout: Optional[int] = 
     completed = await wait_for_complete_response(page, response_count_before, timeout)
     send_stage = "complete"
     response_text = completed['html']
+    dump_path = os.environ.get("GEMINI_DUMP_HTML")
+    if dump_path:
+        # Debug aid: keep the raw reply DOM so the markdown cleanup can be checked against it.
+        fd = os.open(dump_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as dump:
+            dump.write(response_text)
     text_content = completed['text'].strip()
     parsed_tools = parse_tool_calls(text_content)
     if parsed_tools:
         return json.dumps({"tool_calls": parsed_tools}, ensure_ascii=False)
 
     # No tool calls - convert HTML to markdown
-    response_text = md(response_text, heading_style="ATX", code_language_callback=lambda el: next(
-        (name[len('language-'):] for name in el.get('class', []) if name.startswith('language-')), ''
-    ))
+    response_text = reply_html_to_markdown(response_text)
     
     return response_text.strip()
 
@@ -634,6 +664,12 @@ async def chat_completions(request: ChatRequest, http_request: Request = None):
             return await guarded_chat_completions(request, http_request)
         except GuardStopped as error:
             raise HTTPException(400, f"Gemini requests stopped: {error}")
+        except HTTPException as error:
+            # A malformed client request says nothing about Gemini; do not stop the run for it.
+            if error.status_code not in CLIENT_ERROR_STATUSES and (request_guard.limit is not None or stop_on_failure):
+                request_guard.stop(type(error).__name__)
+                raise HTTPException(400, "Gemini run stopped after a request failure") from error
+            raise
         except BaseException as error:
             if request_guard.limit is not None or stop_on_failure:
                 request_guard.stop(type(error).__name__)
