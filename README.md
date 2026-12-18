@@ -564,8 +564,22 @@ by your organization. Workspace activity retention is administrator-controlled.
   file in Tools mode, its output can be included in a prompt sent to Google.
 - Request logs contain opaque session keys, synchronization reasons, character
   counts, and tool-call counts; prompt/response snippets are not logged.
-- API routes have no authentication. Loopback binding limits network exposure,
-  but other local clients can call the API using the saved Google session.
+- Browser-origin protection is always on: requests need a `Host` of
+  `127.0.0.1`, `localhost` or `::1` (add names with `GEMINI_ALLOWED_HOSTS`),
+  requests carrying a foreign `Origin` header are refused, and every `POST`
+  (including `/reset`) must send `Content-Type: application/json`. This blocks
+  cross-site requests and DNS rebinding from web pages.
+- Optional bearer token: set `GEMINI_API_TOKEN` and clients must send
+  `Authorization: Bearer <token>` (`/health` stays open). In OpenCode put the
+  token in the provider's `apiKey`/settings. Without it, other local clients can
+  still call the API using the saved Google session.
+- Limits: `timeout` is capped at `GEMINI_MAX_TIMEOUT` seconds (default 600) and
+  at most `GEMINI_MAX_SESSIONS` Chrome tabs (default 8) stay open; the least
+  recently used idle tab is closed first. Malformed client requests (HTTP 400,
+  401, 403, 404, 413, 422) no longer stop a bounded run.
+- `GEMINI_DUMP_HTML=<path>` (debugging) saves the raw reply HTML, mode 0600; it
+  contains your conversation, so delete it afterwards.
+- The container start paths drop all capabilities and set `no-new-privileges`.
 - Supplied session IDs separate logical conversations; they are not credentials
   and do not authenticate local clients. A caller using another client's ID and
   channel can access that runtime context.

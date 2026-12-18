@@ -11,6 +11,8 @@ Image=localhost/gemini-web-proxy:latest
 ContainerName=gemini-proxy
 Volume=gemini-profile:/root/.gemini-service
 PublishPort=127.0.0.1:8080:8080
+DropCapability=all
+NoNewPrivileges=true
 
 [Service]
 Restart=always
