@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any, Union
@@ -6,9 +6,23 @@ import json
 import asyncio
 import time
 import re
+import os
+import platform
+import sys
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+from uuid import uuid4
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 from playwright.async_api import async_playwright, BrowserContext, Page
 from markdownify import markdownify as md
+from conversation_sync import ConversationSync, fingerprint
+from prompt_compaction import compact_tool_definition, compact_system_prompt
+from request_guard import RequestGuard, GuardStopped, upstream_notice
+from static_metadata import outgoing_metadata
 
 app = FastAPI()
 
@@ -16,14 +30,40 @@ app = FastAPI()
 SERVICE_DIR = Path.home() / ".gemini-service"
 PROFILE_DIR = SERVICE_DIR / "chrome-profile"
 LOGIN_FLAG = SERVICE_DIR / "logged-in"
+SHOW_BROWSER = os.environ.get("GEMINI_SHOW_BROWSER", "0") == "1"
+CHAT_MODEL = "00bx-gemini-chat"
+TOOLS_MODEL = "00bx-gemini-web"
+MAX_PROMPT_CHARS = 24000
 
 # Global state
 context: BrowserContext = None
 playwright_instance = None
 is_ready = False
-session_pages: Dict[str, Page] = {}
-page_locks: Dict[str, asyncio.Lock] = {}
-session_msg_count: Dict[str, int] = {}  # Track message count per session
+model_request_lock = asyncio.Lock()
+reconnect_lock = asyncio.Lock()
+send_stage = "idle"
+last_ui_probe = {}
+stop_on_failure = os.environ.get("GEMINI_STOP_ON_ERROR", "0") == "1"
+request_guard = RequestGuard(
+    int(os.environ["GEMINI_REQUEST_LIMIT"]) if os.environ.get("GEMINI_REQUEST_LIMIT") else None,
+    os.environ.get("GEMINI_REQUEST_LEDGER"),
+)
+
+
+@dataclass
+class BrowserSession:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    sync: ConversationSync = field(default_factory=ConversationSync)
+    page: Optional[Page] = None
+    marker: Optional[tuple] = None
+    users: int = 0
+    tool_policy: Optional[str] = None
+    tool_definitions: Dict[str, Dict] = field(default_factory=dict)
+    last_response: Optional[str] = None
+    repeated_responses: int = 0
+
+
+browser_sessions: Dict[str, BrowserSession] = {}
 
 
 class Message(BaseModel):
@@ -54,7 +94,11 @@ class ChatRequest(BaseModel):
     tool_choice: Optional[Any] = None
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
+    max_completion_tokens: Optional[int] = None
     top_p: Optional[float] = None
+    session_id: Optional[str] = None
+    reset_session: bool = False
+    stream_options: Optional[Dict] = None
 
 def get_content_text(content: Any) -> str:
     """Helper to extract text from string or list content"""
@@ -73,14 +117,31 @@ def get_content_text(content: Any) -> str:
 async def check_logged_in(page: Page) -> bool:
     try:
         await asyncio.sleep(3)
-        input_field = await page.query_selector('rich-textarea')
-        return input_field is not None
-    except:
+        url = urlparse(page.url)
+        if url.scheme != "https" or url.hostname != "gemini.google.com":
+            return False
+
+        # Guest mode also has an editor; require a signed-in account control.
+        account_selectors = (
+            'a[href^="https://accounts.google.com/SignOutOptions"]:visible,'
+            '[aria-label*="Google Account" i]:visible,'
+            '[data-test-id="account-chip"]:visible,'
+            'button[aria-label*="account" i]:visible'
+        )
+        signed_in = await page.locator(account_selectors).count() > 0
+        editor = page.locator('rich-textarea .ql-editor').first
+        return (
+            signed_in
+            and await editor.is_visible()
+            and await editor.get_attribute("contenteditable") == "true"
+        )
+    except Exception:
         return False
 
 
 async def init_browser():
     global context, playwright_instance, is_ready
+    is_ready = False
     
     SERVICE_DIR.mkdir(parents=True, exist_ok=True)
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
@@ -96,12 +157,11 @@ async def init_browser():
     
     playwright_instance = await async_playwright().start()
     
-    headless_args = [] if first_time else ["--headless=new"]
+    headless_args = [] if first_time or SHOW_BROWSER else ["--headless=new"]
     
     context = await playwright_instance.chromium.launch_persistent_context(
         user_data_dir=str(PROFILE_DIR),
         headless=False,
-        channel="chrome",
         args=[
             "--disable-blink-features=AutomationControlled",
             "--disable-extensions",
@@ -120,6 +180,9 @@ async def init_browser():
         for i in range(150):
             if await check_logged_in(page):
                 LOGIN_FLAG.write_text("ok")
+                if SHOW_BROWSER:
+                    print("\n✅ Login saved! Keeping browser visible.\n")
+                    break
                 print("\n✅ Login saved! Restarting in headless mode...\n")
                 await page.close()
                 await context.close()
@@ -129,261 +192,349 @@ async def init_browser():
             if i % 15 == 0 and i > 0:
                 print(f"   Still waiting... ({i*2}s)")
         
-        print("❌ Login timeout")
-        return
+        else:
+            print("❌ Login timeout")
+            return
     
     if not await check_logged_in(page):
-        print("❌ Session expired - deleting profile, please restart")
+        print("❌ Saved session is not authenticated. Opening browser for login...")
         LOGIN_FLAG.unlink(missing_ok=True)
-        return
+        await page.close()
+        await context.close()
+        await playwright_instance.stop()
+        return await init_browser()
     
-    await page.close()
+    if SHOW_BROWSER:
+        await page.bring_to_front()
+        print("📌 Browser visible: use Gemini's model menu to choose a model.")
+    else:
+        await page.close()
     is_ready = True
     print("✅ Service ready!")
     print("🎯 API: http://localhost:8080/v1/chat/completions\n")
 
 
-async def get_or_create_session_page(session_id: str, start_new_chat: bool = False) -> Page:
-    global session_pages, page_locks
-    
-    if session_id not in session_pages:
-        print(f"  → New session: {session_id}")
-        
-        page = await context.new_page()
+@asynccontextmanager
+async def session_scope(key: Optional[str]):
+    session = browser_sessions.get(key) if key is not None else None
+    if session is None:
+        session = BrowserSession()
+        if key is not None:
+            browser_sessions[key] = session
+    session.users += 1
+    try:
+        async with session.lock:
+            yield session
+    finally:
+        session.users -= 1
+        if key is None:
+            if session.page and not session.page.is_closed():
+                await session.page.close()
+        elif session.users == 0 and session.page is None and browser_sessions.get(key) is session:
+            browser_sessions.pop(key, None)
+
+
+async def page_marker(page: Page) -> tuple:
+    observation = await page.evaluate("""() => {
+        const replies = document.querySelectorAll('div[id^="model-response-message-content"]');
+        const last = replies.length ? replies[replies.length - 1] : null;
+        return {url: location.href, count: replies.length, last: last ? last.innerText : ''};
+    }""")
+    return observation["url"], observation["count"], fingerprint(observation["last"])
+
+
+async def replace_session_page(session: BrowserSession) -> Page:
+    session.sync.invalidate()
+    session.marker = None
+    session.tool_policy = None
+    session.tool_definitions = {}
+    if session.page and not session.page.is_closed():
+        await session.page.close()
+    session.page = None
+    page = await context.new_page()
+    try:
         await page.goto('https://gemini.google.com/app')
-        await asyncio.sleep(2)
-        
-        await page.wait_for_selector('rich-textarea', timeout=15000)
-        
-        # Always start fresh for new session
-        try:
-            new_chat_btn = await page.query_selector('side-nav-action-button[data-test-id="new-chat-button"]')
-            if new_chat_btn:
-                await new_chat_btn.click()
-                await asyncio.sleep(1)
-        except:
-            pass
-        
-        await page.wait_for_selector('rich-textarea', timeout=10000)
-        session_pages[session_id] = page
-        page_locks[session_id] = asyncio.Lock()
-        print(f"  ✓ Session {session_id} ready")
-    else:
-        # Check if page is still valid
-        try:
-            _ = session_pages[session_id].url
-        except:
-            del session_pages[session_id]
-            if session_id in page_locks:
-                del page_locks[session_id]
-            return await get_or_create_session_page(session_id, start_new_chat)
-        
-        # Start new chat only if explicitly requested (new conversation)
-        if start_new_chat:
-            print(f"  → Starting new chat in session {session_id}")
-            try:
-                page = session_pages[session_id]
-                new_chat_btn = await page.query_selector('side-nav-action-button[data-test-id="new-chat-button"]')
-                if new_chat_btn:
-                    await new_chat_btn.click()
-                    await asyncio.sleep(1)
-                    await page.wait_for_selector('rich-textarea', timeout=10000)
-            except:
-                pass
-    
-    return session_pages[session_id]
+        await page.wait_for_selector('rich-textarea .ql-editor', timeout=15000)
+        marker = await page_marker(page)
+        url = urlparse(marker[0])
+        if url.scheme != "https" or url.hostname != "gemini.google.com" or url.path.rstrip('/') != '/app' or marker[1] != 0:
+            raise HTTPException(503, "Gemini did not open a fresh conversation")
+    except BaseException:
+        if not page.is_closed():
+            await page.close()
+        raise
+    session.page = page
+    return page
 
 
-def format_tools_prompt(tools: List[Tool]) -> str:
-    """Format tools into a clear prompt for Gemini"""
+def select_tools(tools: Optional[List[Tool]], tool_choice: Any = None) -> List[Tool]:
+    if tool_choice == "none":
+        return []
+    if tool_choice not in (None, "auto", "required") and not isinstance(tool_choice, dict):
+        raise HTTPException(400, "Unsupported tool_choice")
+    if isinstance(tool_choice, dict):
+        if tool_choice.get("type") != "function" or not isinstance(tool_choice.get("function"), dict):
+            raise HTTPException(400, "Unsupported tool_choice")
+        name = tool_choice.get("function", {}).get("name")
+        selected = [tool for tool in tools or [] if tool.function.name == name]
+        if not selected:
+            raise HTTPException(400, "Requested tool is not available")
+        return selected
+    if tool_choice == "required" and not tools:
+        raise HTTPException(400, "tool_choice requires an available tool")
+    return tools or []
+
+
+def format_tools_prompt(tools: List[Tool], tool_choice: Any = None) -> str:
     if not tools:
         return ""
-    
-    prompt = """## TOOL CALLING SYSTEM
-
-═══════════════════════════════════════════════════════════════════════════════
-                    🚨🚨🚨 YOU ARE A TOOL-EXECUTING AI 🚨🚨🚨
-═══════════════════════════════════════════════════════════════════════════════
-
-YOU HAVE FULL ACCESS TO THE USER'S COMPUTER THROUGH TOOLS.
-YOU CAN READ, WRITE, EDIT, LIST, SEARCH, AND EXECUTE ANYTHING.
-
-NEVER SAY:
-❌ "I don't have access to..."
-❌ "I can only see files in..."
-❌ "I cannot access your computer..."
-❌ "Would you like me to... instead?"
-
-YOU MUST:
-✅ USE THE TOOLS PROVIDED
-✅ EXECUTE WHAT THE USER ASKS
-✅ NEVER REFUSE OR MAKE EXCUSES
-
-If user asks to list Desktop → USE list tool on /Users/macbookair/Desktop
-If user asks to read a file → USE read tool
-If user asks to edit → USE edit tool
-JUST DO IT. NO EXCUSES.
-
-═══════════════════════════════════════════════════════════════════════════════
-                    🚨 WRITE vs EDIT - ABSOLUTE RULE 🚨
-═══════════════════════════════════════════════════════════════════════════════
-
-WRITE TOOL IS PROHIBITED FOR EXISTING FILES!
-
-• File already exists? → YOU MUST USE EDIT TOOL. WRITE IS FORBIDDEN.
-• User says "update", "change", "modify", "fix", "edit", "improve", "enhance" → EDIT TOOL ONLY
-• WRITE tool is ONLY for creating brand new files that don't exist yet
-
-═══════════════════════════════════════════════════════════════════════════════
-                    ⛔ NEVER PUT CODE DIRECTLY IN JSON ⛔
-═══════════════════════════════════════════════════════════════════════════════
-
-ALL code/content must be in markdown code blocks with placeholders:
-- WRITE: USE_CODE_BLOCK_ABOVE
-- EDIT: USE_OLD_CODE_ABOVE and USE_NEW_CODE_ABOVE
-
-═══════════════════════════════════════════════════════════════════════════════
-                    🔴🔴🔴 EDIT TOOL - CRITICAL FORMAT 🔴🔴🔴
-═══════════════════════════════════════════════════════════════════════════════
-
-THE EDIT TOOL HAS A VERY SPECIFIC FORMAT. FOLLOW IT EXACTLY OR IT WILL FAIL.
-
-STEP 1: Write the OLD code (code to find) in a markdown code block
-STEP 2: Write the NEW code (replacement) in a SECOND markdown code block  
-STEP 3: Write the JSON with PLACEHOLDERS (not actual code!)
-
-✅ CORRECT EDIT FORMAT:
-
-Old code to replace:
-```html
-<section id="about">Old content here</section>
-```
-
-New replacement:
-```html
-<section id="skills">New content here</section>
-<section id="about">Old content here</section>
-```
-
-{"tool_calls": [{"name": "edit", "arguments": {"filePath": "/path/file.html", "oldString": "USE_OLD_CODE_ABOVE", "newString": "USE_NEW_CODE_ABOVE"}}]}
-
-❌ WRONG - NEVER DO THIS:
-{"tool_calls": [{"name": "edit", "arguments": {"filePath": "/path.html", "oldString": "<actual code here>", "newString": "<actual code here>"}}]}
-
-❌ WRONG - NEVER PUT USE_OLD_CODE_ABOVE INSIDE newString:
-{"tool_calls": [{"name": "edit", "arguments": {"newString": "USE_OLD_CODE_ABOVE\\n<code>"}}]}
-
-THE PLACEHOLDERS ARE LITERAL STRINGS:
-- oldString MUST be exactly: "USE_OLD_CODE_ABOVE"
-- newString MUST be exactly: "USE_NEW_CODE_ABOVE"
-
-═══════════════════════════════════════════════════════════════════════════════
-                         📁 OTHER FILE OPERATIONS
-═══════════════════════════════════════════════════════════════════════════════
-
-READ FILE:
-{"tool_calls": [{"name": "read", "arguments": {"filePath": "/path/file.txt"}}]}
-
-WRITE NEW FILE (ONLY for files that DON'T EXIST):
-```html
-<!DOCTYPE html>
-<html><body>Content</body></html>
-```
-{"tool_calls": [{"name": "write", "arguments": {"filePath": "/new-file.html", "content": "USE_CODE_BLOCK_ABOVE"}}]}
-
-═══════════════════════════════════════════════════════════════════════════════
-                         🔍 SEARCH & NAVIGATION
-═══════════════════════════════════════════════════════════════════════════════
-
-FIND FILES:
-{"tool_calls": [{"name": "glob", "arguments": {"pattern": "**/*.tsx"}}]}
-
-SEARCH CONTENT:
-{"tool_calls": [{"name": "grep", "arguments": {"pattern": "functionName", "path": "/project"}}]}
-
-LIST DIRECTORY:
-{"tool_calls": [{"name": "list", "arguments": {"path": "/directory"}}]}
-
-EXECUTE COMMAND:
-{"tool_calls": [{"name": "execute", "arguments": {"command": "npm test"}}]}
-
-MULTIPLE TOOLS:
-{"tool_calls": [{"name": "read", "arguments": {"filePath": "/a.js"}}, {"name": "read", "arguments": {"filePath": "/b.js"}}]}
-
-═══════════════════════════════════════════════════════════════════════════════
-                         ⛔ FORBIDDEN ⛔
-═══════════════════════════════════════════════════════════════════════════════
-
-❌ Refusing to use tools or making excuses
-❌ WRITE tool on existing file (USE EDIT!)
-❌ Code directly in JSON (use code blocks + placeholders)
-❌ YAML format
-❌ JSON in code blocks
-
-═══════════════════════════════════════════════════════════════════════════════
-                         AVAILABLE TOOLS
-═══════════════════════════════════════════════════════════════════════════════
-
-"""
-    for tool in tools:
-        func = tool.function
-        prompt += f"▸ {func.name}"
-        if func.description:
-            prompt += f" - {func.description}"
-        prompt += "\n"
-        
-        if func.parameters and func.parameters.get('properties'):
-            props = func.parameters['properties']
-            required = func.parameters.get('required', [])
-            for pname, pinfo in props.items():
-                req = " ⚠REQUIRED" if pname in required else ""
-                ptype = pinfo.get('type', '')
-                desc = pinfo.get('description', '')
-                prompt += f"    {pname} ({ptype}){req}: {desc}\n"
-        prompt += "\n"
-    
-    prompt += """═══════════════════════════════════════════════════════════════════════════════
-REMEMBER: YOU HAVE FULL SYSTEM ACCESS. USE THE TOOLS. NEVER REFUSE.
-═══════════════════════════════════════════════════════════════════════════════
-"""
-    return prompt
+    instruction = "Use a listed tool only when needed; otherwise answer normally."
+    if tool_choice == "required" or isinstance(tool_choice, dict):
+        instruction = "Call a listed tool in this response."
+    definitions = [compact_tool_definition(tool.function.model_dump(exclude_none=True)) for tool in tools]
+    return (
+        "The tools below run in an external client, outside Gemini. Produce JSON requests; do not execute commands or use built-in Gemini tools. Results arrive in the next message.\n"
+        f"{instruction}\n"
+        'Tool calls: JSON only, no prose/fences: {"tool_calls":[{"name":"tool_name","arguments":{}}]}. '
+        "Use real arguments matching the supplied schemas.\n"
+        f"Tools: {json.dumps(definitions, ensure_ascii=False, separators=(',', ':'))}"
+    )
 
 
-def format_conversation(messages: List[Message], tools: Optional[List[Tool]] = None) -> str:
-    """Format messages into a conversation prompt"""
-    formatted = []
-    
-    # Add tools prompt at the beginning if tools are provided
-    if tools:
-        formatted.append(format_tools_prompt(tools))
-    
+def get_chat_content(content: Any) -> str:
+    parts = [content] if isinstance(content, str) else [
+        item.get("text", "") for item in content or []
+        if isinstance(item, dict) and item.get("type") == "text"
+    ]
+    return "\n".join(part for part in parts if not any(
+        part.strip().startswith(f"<{tag}>") and part.strip().endswith(f"</{tag}>")
+        for tag in ("system-update", "system-reminder")
+    ))
+
+
+def format_conversation(messages: List[Message], tools: Optional[List[Tool]] = None,
+                        tool_choice: Any = None, chat_only: bool = False,
+                        bindings: Optional[Dict[str, tuple]] = None) -> str:
+    tools = [] if chat_only else select_tools(tools, tool_choice)
+    forwarded = []
     for msg in messages:
-        role = msg.role
-        content = get_content_text(msg.content)
-        
-        if role == "system":
-            formatted.append(f"System Instructions:\n{content}")
-        elif role == "user":
-            formatted.append(f"User: {content}")
-        elif role == "assistant":
-            if msg.tool_calls:
-                # Format previous tool calls
-                tc_str = json.dumps({"tool_calls": [
-                    {"name": tc.get("function", {}).get("name"), 
-                     "arguments": json.loads(tc.get("function", {}).get("arguments", "{}"))}
-                    for tc in msg.tool_calls
-                ]})
-                formatted.append(f"Assistant: {tc_str}")
-            elif content:
-                formatted.append(f"Assistant: {content}")
-        elif role == "tool":
-            tool_name = msg.name or "tool"
-            formatted.append(f"Tool Result ({tool_name}):\n{content}")
-    
-    return "\n\n".join(formatted)
+        if chat_only and msg.role not in ("user", "assistant"):
+            continue
+        content = get_chat_content(msg.content) if chat_only else get_content_text(msg.content)
+        if not chat_only and msg.role in ("system", "developer"):
+            content = compact_system_prompt(content)
+        if not chat_only and msg.role == "assistant" and msg.tool_calls:
+            calls = [{"id": call.get("id"), "name": call.get("function", {}).get("name"),
+                      "arguments": json.loads(call.get("function", {}).get("arguments", "{}"))}
+                     for call in msg.tool_calls]
+            content = json.dumps({"tool_calls": calls}, ensure_ascii=False, separators=(",", ":"))
+        if content or msg.role == "tool":
+            label = f"tool ({msg.name or 'tool'})" if msg.role == "tool" else msg.role
+            if msg.role == "tool" and msg.tool_call_id:
+                label += f" [{msg.tool_call_id}]"
+                if bindings and msg.tool_call_id in bindings:
+                    index, name = bindings[msg.tool_call_id]
+                    label += f" (request {index + 1}: {name})"
+            forwarded.append((label, content))
+    if len(forwarded) == 1 and forwarded[0][0] == "user":
+        conversation = forwarded[0][1]
+    else:
+        conversation = "\n\n".join(f"{role}: {content}" for role, content in forwarded)
+    if tools and not chat_only:
+        return format_tools_prompt(tools, tool_choice) + "\n\n" + conversation
+    return conversation
+
+
+def normalize_message(message: Message, chat_only: bool) -> Optional[Message]:
+    if chat_only and message.role not in ("user", "assistant"):
+        return None
+    content = get_chat_content(message.content) if chat_only else get_content_text(message.content)
+    calls = None
+    if not chat_only and message.tool_calls:
+        calls = []
+        for call in message.tool_calls:
+            function = call.get("function")
+            if not isinstance(function, dict) or not isinstance(function.get("name"), str):
+                raise HTTPException(400, "Invalid tool-call history")
+            arguments = function.get("arguments", "{}")
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except json.JSONDecodeError:
+                    raise HTTPException(400, "Invalid tool-call arguments")
+            if not isinstance(arguments, dict):
+                raise HTTPException(400, "Invalid tool-call arguments")
+            calls.append({"id": call.get("id"), "type": "function", "function": {
+                "name": function["name"], "arguments": json.dumps(arguments, sort_keys=True, ensure_ascii=False)
+            }})
+    if not content and not calls and message.role != "tool":
+        return None
+    return Message(role=message.role, content=content, tool_calls=calls,
+                   tool_call_id=message.tool_call_id, name=message.name)
+
+
+def message_fingerprint(message: Message) -> str:
+    value = message.model_dump(exclude_none=True)
+    for call in value.get("tool_calls") or []:
+        call["function"]["arguments"] = json.loads(call["function"]["arguments"])
+    return fingerprint(value)
+
+
+def session_key(request: ChatRequest, http_request: Optional[Request], chat_only: bool) -> Optional[str]:
+    headers = http_request.headers if http_request else {}
+    # The affinity header can refer to a parent; prefer the actual UI session ID.
+    explicit = headers.get("x-opencode-session-id")
+    if explicit is not None and request.session_id is not None and explicit != request.session_id:
+        raise HTTPException(400, "Conflicting session IDs")
+    identity = explicit if explicit is not None else request.session_id
+    if identity is None:
+        identity = headers.get("x-opencode-session")
+    if identity is None:
+        identity = headers.get("x-session-id")
+    if identity is None:
+        return None
+    if not identity.strip() or len(identity) > 256:
+        raise HTTPException(400, "Invalid session ID")
+    channel = headers.get("x-gemini-channel")
+    if channel is not None and (not channel.strip() or len(channel) > 256):
+        raise HTTPException(400, "Invalid session channel")
+    if channel is None:
+        channel = next((line.strip() for message in request.messages
+                        if message.role in ("system", "developer")
+                        for line in get_content_text(message.content).splitlines() if line.strip()), "default")
+    mode = "chat" if chat_only else "tools"
+    return mode + ":" + fingerprint([identity, channel])
+
+
+def prepare_prompt(request: ChatRequest, session: BrowserSession, chat_only: bool,
+                   active_tools: List[Tool]):
+    messages = [value for message in request.messages
+                if (value := normalize_message(message, chat_only)) is not None]
+    instructions = [message for message in messages if message.role in ("system", "developer")]
+    history = [message for message in messages if message.role not in ("system", "developer")]
+    plan = session.sync.plan(fingerprint([message_fingerprint(message) for message in instructions]),
+                             tuple(message_fingerprint(message) for message in history), request.reset_session)
+    forwarded = messages if plan.rebuild else history[plan.start:]
+    if not chat_only:
+        previous = () if plan.rebuild else [*instructions, *history[:plan.start]]
+        forwarded = outgoing_metadata(forwarded, previous)
+    bindings = {call["id"]: (index, call["function"]["name"])
+                for message in history for index, call in enumerate(message.tool_calls or []) if call.get("id")}
+    text = format_conversation(forwarded, chat_only=chat_only, bindings=bindings)
+    catalog = None if plan.rebuild else session.sync.catalog
+    previous_definitions = {} if plan.rebuild else session.tool_definitions
+    if active_tools:
+        definitions = request.tools or active_tools
+        if len({tool.function.name for tool in definitions}) != len(definitions):
+            raise HTTPException(400, "Duplicate tool names")
+        current_definitions = {tool.function.name: tool.function.model_dump(exclude_none=True)
+                               for tool in definitions}
+        current_catalog = fingerprint(current_definitions)
+        if current_catalog != catalog:
+            if catalog is None:
+                protocol = format_tools_prompt(definitions, request.tool_choice)
+            else:
+                changed = [compact_tool_definition(value) for name, value in current_definitions.items()
+                           if previous_definitions.get(name) != value]
+                removed = [name for name in previous_definitions if name not in current_definitions]
+                protocol = "Update the tool catalogue: " + json.dumps(
+                    {"replace": changed, "remove": removed}, ensure_ascii=False, separators=(',', ':'))
+            text = protocol + "\n\n" + text
+            catalog = current_catalog
+        policy = fingerprint([sorted(tool.function.name for tool in active_tools), request.tool_choice])
+        if (not plan.rebuild and policy != session.tool_policy) or isinstance(request.tool_choice, dict):
+            names = json.dumps([tool.function.name for tool in active_tools])
+            required = request.tool_choice == "required" or isinstance(request.tool_choice, dict)
+            instruction = "Request a tool in JSON." if required else "Use tools only if needed; otherwise reply normally."
+            text = f"Available tools: {names}. {instruction}\n\n" + text
+        elif request.tool_choice == "required" and not plan.rebuild:
+            text = "Request a tool in JSON for this turn.\n\n" + text
+    elif not chat_only and catalog is not None:
+        policy = fingerprint([[], request.tool_choice])
+        if policy != session.tool_policy:
+            text = "Tools are disabled; reply normally until tools are enabled again.\n\n" + text
+    return text, plan, catalog
+
+
+async def read_response_snapshot(page: Page) -> Dict[str, Any]:
+    return await page.evaluate(r'''() => {
+        const replies = [...document.querySelectorAll('div[id^="model-response-message-content"]')];
+        const reply = replies[replies.length - 1];
+        const notices = [...document.querySelectorAll('[role="alert"], [role="dialog"], snack-bar-container')]
+            .filter(el => el.getClientRects().length > 0).map(el => el.innerText);
+        const limitText = /(?:reached|hit|exceeded).{0,80}(?:limit|quota)|too many requests|quota exceeded|resource_exhausted|(?:已達|已超過|達到).{0,30}(?:使用上限|用量上限|配額|要求上限)/i;
+        for (const el of document.querySelectorAll('body *')) {
+            if (!el.children.length && el.getClientRects().length
+                && !el.closest('user-query, model-response, .user-query-container')
+                && limitText.test(el.innerText || '')) notices.push(el.innerText);
+        }
+        const notice = notices.join('\n');
+        if (!reply) return {count: 0, finished: false, notice};
+        const container = reply.closest('model-response');
+        const hasAction = name => !!container && [...container.querySelectorAll(
+            `button [data-mat-icon-name="${name}"]`
+        )].some(icon => icon.closest('button').getClientRects().length > 0);
+        return {
+            count: replies.length,
+            notice,
+            id: reply.id,
+            html: reply.innerHTML,
+            text: reply.innerText || reply.textContent || '',
+            finished: reply.getAttribute('aria-busy') === 'false'
+        };
+    }''')
+
+
+async def wait_for_complete_response(page: Page, previous_count: int, timeout: int) -> Dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    previous = None
+    stable_count = 0
+    while time.monotonic() < deadline:
+        try:
+            snapshot = await read_response_snapshot(page)
+        except Exception:
+            previous = None
+            stable_count = 0
+        else:
+            notice = upstream_notice(snapshot.get('notice', ''))
+            if snapshot['count'] > previous_count:
+                notice = notice or upstream_notice(snapshot.get('text', ''))
+            if notice:
+                request_guard.stop(notice)
+                raise GuardStopped(notice)
+            if request_guard.stopped:
+                raise GuardStopped(request_guard.stopped)
+            # A pause in streaming is not a completed response.
+            if snapshot['count'] > previous_count and snapshot['finished'] and snapshot.get('text', '').strip():
+                current = (snapshot['id'], snapshot['html'], snapshot['text'])
+                stable_count = stable_count + 1 if current == previous else 0
+                previous = current
+                if stable_count >= 2:
+                    return snapshot
+            else:
+                previous = None
+                stable_count = 0
+        await asyncio.sleep(0.3)
+    raise TimeoutError("Gemini response did not finish before the request timeout")
+
+
+def observe_upstream_response(response):
+    url = urlparse(response.url)
+    if url.hostname == "gemini.google.com" and response.status == 429:
+        request_guard.stop("upstream_http_429")
 
 
 async def send_to_gemini(page: Page, text: str, timeout: Optional[int] = None) -> str:
+    page.on("response", observe_upstream_response)
+    try:
+        return await send_monitored_prompt(page, text, timeout)
+    finally:
+        page.remove_listener("response", observe_upstream_response)
+
+
+async def send_monitored_prompt(page: Page, text: str, timeout: Optional[int] = None) -> str:
+    global send_stage, last_ui_probe
+    send_stage = "editor"
     if timeout is None:
         timeout = 300  # 5 minute default
     
@@ -396,7 +547,8 @@ async def send_to_gemini(page: Page, text: str, timeout: Optional[int] = None) -
     
     await input_div.click()
     await asyncio.sleep(0.1)
-    await page.keyboard.press('Meta+A')
+    select_all = 'Meta+A' if platform.system() == 'Darwin' else 'Control+A'
+    await page.keyboard.press(select_all)
     await page.keyboard.press('Backspace')
     await asyncio.sleep(0.1)
     
@@ -409,286 +561,180 @@ async def send_to_gemini(page: Page, text: str, timeout: Optional[int] = None) -
     }''', text)
     await asyncio.sleep(0.3)
     
+    send_stage = "send_control"
+    last_ui_probe = await page.evaluate(r'''() => ({
+        editorChars: (document.querySelector('rich-textarea .ql-editor')?.innerText || '').length,
+        controls: [...document.querySelectorAll('button')].filter(button =>
+            [...button.querySelectorAll('[data-mat-icon-name]')].some(icon => /send/i.test(icon.getAttribute('data-mat-icon-name')))
+            || /send|傳送|发送/i.test(button.getAttribute('aria-label') || '')
+        ).map(button => ({label: button.getAttribute('aria-label'), disabled: button.disabled,
+            visible: !!button.getClientRects().length,
+            icons: [...button.querySelectorAll('[data-mat-icon-name]')].map(icon => icon.getAttribute('data-mat-icon-name'))}))
+    })''')
+    print(f"🔎 Send stage:{send_stage} | UI:{json.dumps(last_ui_probe, ensure_ascii=False)}")
     try:
-        send_button = await page.wait_for_selector('button[aria-label="Send message"]', timeout=3000)
+        send_button = await page.wait_for_selector(
+            'button[aria-label="Send message"], button[aria-label="傳送訊息"], button[aria-label="发送消息"]',
+            timeout=3000,
+        )
+    except Exception:
+        send_button = None
+    send_stage = "submit"
+    request_guard.reserve()
+    print(f"📊 Model requests:{request_guard.count} | limit:{request_guard.limit}")
+    if send_button is not None:
         await send_button.click()
-    except:
+    else:
         await page.keyboard.press('Enter')
     
     await asyncio.sleep(1)
     
-    response_text = None
-    start_time = time.time()
-    previous_length = 0
-    stable_count = 0
-    
-    while (time.time() - start_time) < timeout:
-        try:
-            response_divs = await page.query_selector_all('div[id^="model-response-message-content"]')
-            
-            # Only process if we have a NEW response
-            if len(response_divs) > response_count_before:
-                # Get the newest response (last one)
-                last_response = response_divs[-1]
-                current_text = await last_response.evaluate('(el) => el.innerHTML')
-                
-                if current_text:
-                    if len(current_text) == previous_length:
-                        stable_count += 1
-                        if stable_count >= 2:
-                            response_text = current_text
-                            break
-                    else:
-                        previous_length = len(current_text)
-                        stable_count = 0
-        except:
-            pass
-        await asyncio.sleep(0.3)
-    
-    if not response_text:
-        raise Exception(f"Timeout after {timeout}s")
-    
-    # Extract code blocks and text using JavaScript (preserves formatting)
-    extraction = await page.evaluate('''() => {
-        const lastResponse = [...document.querySelectorAll('div[id^="model-response-message-content"]')].pop();
-        if (!lastResponse) return { text: '', codeBlocks: [] };
-        
-        // Try multiple selectors for code blocks in Gemini
-        const selectors = [
-            'code-block code',
-            'code-block',
-            'pre code', 
-            'pre',
-            '.code-container code',
-            '[class*="code"] pre',
-            'code[class*="language"]'
-        ];
-        
-        let codeBlocks = [];
-        for (const sel of selectors) {
-            const els = lastResponse.querySelectorAll(sel);
-            if (els.length > 0) {
-                codeBlocks = [...els].map(el => el.innerText || el.textContent || '');
-                break;
-            }
-        }
-        
-        // Get full text content
-        const text = lastResponse.innerText || lastResponse.textContent || '';
-        
-        return { text, codeBlocks };
-    }''')
-    
-    text_content = extraction.get('text', '').replace('\\_', '_')
-    code_blocks = extraction.get('codeBlocks', [])
-    
-    # Check for tool_calls JSON
-    tool_match = re.search(r'\{"tool_calls"\s*:', text_content)
-    
-    if tool_match:
-        # Parse the tool call JSON
-        tool_start = tool_match.start()
-        depth = 0
-        tool_end = tool_start
-        for i, c in enumerate(text_content[tool_start:], tool_start):
-            if c == '{': depth += 1
-            elif c == '}': 
-                depth -= 1
-                if depth == 0:
-                    tool_end = i + 1
-                    break
-        
-        tool_json_str = text_content[tool_start:tool_end]
-        
-        try:
-            tool_data = json.loads(tool_json_str)
-            
-            # Replace placeholders with code blocks
-            if tool_data.get("tool_calls"):
-                for tc in tool_data["tool_calls"]:
-                    args = tc.get("arguments", {})
-                    tool_name = tc.get("name", "")
-                    
-                    # Handle WRITE: USE_CODE_BLOCK_ABOVE
-                    for key in ["content", "file_text"]:
-                        if key in args:
-                            val = str(args[key])
-                            is_placeholder = val == "USE_CODE_BLOCK_ABOVE"
-                            is_corrupted = (
-                                "\\N" in val or "\\U" in val or
-                                val.startswith("\n\n") or val.startswith("\\n\\n")
-                            )
-                            if (is_placeholder or is_corrupted) and code_blocks:
-                                print(f"  🔧 Replacing content with code block")
-                                tc["arguments"][key] = code_blocks[0]
-                    
-                    # Handle EDIT tool
-                    if tool_name == "edit":
-                        old_val = args.get("oldString", "")
-                        new_val = args.get("newString", "")
-                        
-                        # Case 1: Correct placeholders used
-                        if old_val == "USE_OLD_CODE_ABOVE" and len(code_blocks) >= 1:
-                            print(f"  🔧 Replacing oldString with first code block")
-                            tc["arguments"]["oldString"] = code_blocks[0]
-                        if new_val == "USE_NEW_CODE_ABOVE" and len(code_blocks) >= 2:
-                            print(f"  🔧 Replacing newString with second code block")
-                            tc["arguments"]["newString"] = code_blocks[1]
-                        
-                        # Case 2: Gemini put code directly in JSON (wrong but recoverable)
-                        # Detect by checking if value is long HTML/code (not a placeholder)
-                        if old_val and old_val != "USE_OLD_CODE_ABOVE" and len(old_val) > 50:
-                            print(f"  ⚠️ Gemini put code directly in oldString (not using placeholder)")
-                            # Unescape the JSON-escaped content
-                            tc["arguments"]["oldString"] = old_val.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
-                        if new_val and new_val != "USE_NEW_CODE_ABOVE" and len(new_val) > 50:
-                            print(f"  ⚠️ Gemini put code directly in newString (not using placeholder)")
-                            tc["arguments"]["newString"] = new_val.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
-                        
-                        # Case 3: Gemini put USE_OLD_CODE_ABOVE inside newString (very wrong)
-                        if "USE_OLD_CODE_ABOVE" in new_val and new_val != "USE_NEW_CODE_ABOVE":
-                            print(f"  ⚠️ Gemini incorrectly put USE_OLD_CODE_ABOVE in newString, fixing...")
-                            # Try to extract the actual new content after the placeholder
-                            fixed_new = new_val.replace("USE_OLD_CODE_ABOVE", "").strip()
-                            if fixed_new.startswith("\\n"):
-                                fixed_new = fixed_new[2:]
-                            tc["arguments"]["newString"] = fixed_new.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
-            
-            return json.dumps(tool_data)
-        except:
-            return tool_json_str
-    
+    send_stage = "response"
+    completed = await wait_for_complete_response(page, response_count_before, timeout)
+    send_stage = "complete"
+    response_text = completed['html']
+    text_content = completed['text'].strip()
+    parsed_tools = parse_tool_calls(text_content)
+    if parsed_tools:
+        return json.dumps({"tool_calls": parsed_tools}, ensure_ascii=False)
+
     # No tool calls - convert HTML to markdown
-    response_text = md(response_text, heading_style="ATX", code_language_callback=lambda el: el.get('class', [''])[0].replace('language-', '') if el.get('class') else '')
+    response_text = md(response_text, heading_style="ATX", code_language_callback=lambda el: next(
+        (name[len('language-'):] for name in el.get('class', []) if name.startswith('language-')), ''
+    ))
     
     return response_text.strip()
 
 
 def parse_tool_calls(response: str) -> Optional[List[Dict]]:
-    """Extract tool calls from response - handles multiple formats robustly"""
-    cleaned = response.replace('\\_', '_')
-    
-    # Method 1: Standard JSON with "tool_calls": [...]
-    start = cleaned.find('"tool_calls"')
-    if start != -1:
-        arr_start = cleaned.find('[', start)
-        if arr_start != -1:
-            depth = 0
-            for i, c in enumerate(cleaned[arr_start:], arr_start):
-                if c == '[':
-                    depth += 1
-                elif c == ']':
-                    depth -= 1
-                    if depth == 0:
-                        try:
-                            return json.loads(cleaned[arr_start:i+1])
-                        except:
-                            break
-    
-    # Method 2: YAML-style "tool_calls:" - parse manually
-    if 'tool_calls:' in cleaned:
-        try:
-            lines = cleaned.split('\n')
-            tools = []
-            current_tool = None
-            in_args = False
-            
-            for line in lines:
-                stripped = line.strip()
-                # New tool entry: "- name: xxx"
-                if stripped.startswith('- name:'):
-                    if current_tool:
-                        tools.append(current_tool)
-                    current_tool = {"name": stripped.split(':', 1)[1].strip(), "arguments": {}}
-                    in_args = False
-                # Arguments section
-                elif stripped == 'arguments:' and current_tool:
-                    in_args = True
-                # Argument key-value
-                elif in_args and current_tool and ':' in stripped and not stripped.startswith('-'):
-                    key, val = stripped.split(':', 1)
-                    current_tool["arguments"][key.strip()] = val.strip()
-            
-            if current_tool:
-                tools.append(current_tool)
-            
-            if tools:
-                print(f"  ✅ Parsed YAML-style tool_calls: {[t['name'] for t in tools]}")
-                return tools
-        except:
-            pass
-    
-    # Method 3: Find any JSON object with "name" and "arguments"
-    pattern = r'\{\s*"name"\s*:\s*"([^"]+)"\s*,\s*"arguments"\s*:\s*(\{[^{}]*\})'
-    matches = re.findall(pattern, cleaned)
-    if matches:
-        tools = []
-        for name, args_str in matches:
-            try:
-                args = json.loads(args_str)
-            except:
-                args = {}
-            tools.append({"name": name, "arguments": args})
-        if tools:
-            print(f"  ✅ Parsed JSON objects: {[t['name'] for t in tools]}")
-            return tools
-    
-    return None
+    text = response.strip()
+    if text.startswith("JSON\n"):
+        text = text[5:].lstrip()
+    fenced = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", text, flags=re.DOTALL)
+    if fenced:
+        text = fenced.group(1)
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    calls = data.get("tool_calls") if isinstance(data, dict) else None
+    if not isinstance(calls, list) or not calls:
+        return None
+    if not all(isinstance(call, dict) and isinstance(call.get("name"), str)
+               and isinstance(call.get("arguments"), dict) for call in calls):
+        return None
+    return [{"name": call["name"], "arguments": call["arguments"]} for call in calls]
 
 
 @app.post("/v1/chat/completions")
-async def chat_completions(request: ChatRequest):
-    if not is_ready:
+async def chat_completions(request: ChatRequest, http_request: Request = None):
+    async with model_request_lock:
+        try:
+            request_guard.check()
+            return await guarded_chat_completions(request, http_request)
+        except GuardStopped as error:
+            raise HTTPException(400, f"Gemini requests stopped: {error}")
+        except BaseException as error:
+            if request_guard.limit is not None or stop_on_failure:
+                request_guard.stop(type(error).__name__)
+                if isinstance(error, Exception):
+                    raise HTTPException(400, "Gemini run stopped after a request failure") from error
+            raise
+
+
+async def browser_alive() -> bool:
+    if context is None:
+        return False
+    try:
+        await asyncio.wait_for(context.cookies("https://gemini.google.com"), timeout=5)
+        return True
+    except Exception:
+        return False
+
+
+async def ensure_ready() -> None:
+    """Relaunch a dropped Chromium context instead of failing every later request."""
+    global context, playwright_instance, is_ready
+    if is_ready and await browser_alive():
+        return
+    if not is_ready and context is None and playwright_instance is None:
         raise HTTPException(503, "Service initializing...")
-    
+    async with reconnect_lock:
+        if is_ready and await browser_alive():
+            return
+        if not LOGIN_FLAG.exists():
+            raise HTTPException(503, "Gemini login expired; restart the proxy to log in again")
+        print("🔄 Gemini browser is gone, relaunching...", flush=True)
+        is_ready = False
+        for session in browser_sessions.values():
+            session.page = None
+            session.marker = None
+            session.sync.invalidate()
+        for closer in (lambda: context.close(), lambda: playwright_instance.stop()):
+            try:
+                await closer()
+            except Exception:
+                pass
+        context = playwright_instance = None
+        try:
+            await init_browser()
+        except Exception as error:
+            raise HTTPException(503, "Could not relaunch the Gemini browser") from error
+        if not is_ready:
+            raise HTTPException(503, "Could not relaunch the Gemini browser")
+
+
+async def guarded_chat_completions(request: ChatRequest, http_request: Request = None):
+    await ensure_ready()
     if not request.messages:
         raise HTTPException(400, "Messages required")
-    
-    # Use system prompt hash for session ID
-    session_id = "default"
-    for msg in request.messages:
-        content_text = get_content_text(msg.content)
-        if msg.role == "system" and content_text:
-            session_id = str(hash(content_text[:100]))[:8]
-            break
-    
-    # Detect new conversation: compare current message count with what we've seen
-    # New conversation = message count reset or decreased (OpenCode started fresh)
-    current_msg_count = len(request.messages)
-    prev_msg_count = session_msg_count.get(session_id, 0)
-    
-    # It's a new conversation if:
-    # - We've never seen this session, OR
-    # - Message count is less than before (conversation was reset)
-    is_new_conversation = session_id not in session_msg_count or current_msg_count < prev_msg_count
-    
-    if is_new_conversation:
-        print(f"  🆕 New conversation detected (msgs: {current_msg_count}, prev: {prev_msg_count})")
-    
-    # Update tracked count
-    session_msg_count[session_id] = current_msg_count
-    
-    page = await get_or_create_session_page(session_id, start_new_chat=is_new_conversation)
-    
-    async with page_locks[session_id]:
-        conversation = format_conversation(request.messages, request.tools)
-        print(f"\n📥 [{time.strftime('%H:%M:%S')}] Session:{session_id} | msgs:{current_msg_count} | {conversation[:60]}...")
-        
+    chat_only = request.model == CHAT_MODEL
+    active_tools = [] if chat_only else select_tools(request.tools, request.tool_choice)
+    key = session_key(request, http_request, chat_only)
+    async with session_scope(key) as session:
+        if session.page is None or session.page.is_closed():
+            session.sync.invalidate()
+        elif session.marker != await page_marker(session.page):
+            session.sync.invalidate()
+        conversation, plan, catalog = prepare_prompt(request, session, chat_only, active_tools)
+        original_chars = len(conversation)
+        if original_chars > MAX_PROMPT_CHARS:
+            head = conversation[:8000]
+            tail = conversation[-(MAX_PROMPT_CHARS - 8000):]
+            conversation = head + "\n\n[... middle omitted for browser performance ...]\n\n" + tail
+            print(f"✂️ Prompt truncated {original_chars} -> {len(conversation)} chars", flush=True)
+        if not conversation.strip():
+            raise HTTPException(400, "No conversation content to forward")
+        if plan.rebuild:
+            await replace_session_page(session)
+        page = session.page
+        input_chars = (0 if plan.rebuild else session.sync.context_chars) + len(conversation)
+        print(f"📥 Session:{key or 'isolated'} | sync:{plan.reason} | chars:{len(conversation)}")
+        session.sync.invalidate()
         try:
             response = await send_to_gemini(page, conversation, request.timeout)
-            print(f"📤 [{time.strftime('%H:%M:%S')}] {response[:80]}...")
+            response_hash = fingerprint(response.strip())
+            session.repeated_responses = session.repeated_responses + 1 if response_hash == session.last_response else 1
+            session.last_response = response_hash
+            if (stop_on_failure or request_guard.limit is not None) and session.repeated_responses >= 3:
+                request_guard.stop("repeated_response_possible_usage_limit")
+                raise GuardStopped(request_guard.stopped)
+            print(f"📤 Session:{key or 'isolated'} | chars:{len(response)}")
             
             # Check for tool calls
             tool_calls = None
             finish_reason = "stop"
             
-            if request.tools:
+            if active_tools:
                 parsed_tools = parse_tool_calls(response)
                 if parsed_tools:
+                    allowed_names = {tool.function.name for tool in active_tools}
+                    if any(call["name"] not in allowed_names for call in parsed_tools):
+                        raise HTTPException(502, "Gemini requested an unavailable tool")
                     tool_calls = []
                     for i, tc in enumerate(parsed_tools):
                         tool_calls.append({
-                            "id": f"call_{int(time.time())}_{i}",
+                            "id": f"call_{uuid4().hex}",
                             "type": "function",
                             "function": {
                                 "name": tc.get("name"),
@@ -696,7 +742,11 @@ async def chat_completions(request: ChatRequest):
                             }
                         })
                     finish_reason = "tool_calls"
-                    print(f"🔧 Tool calls detected: {[tc['function']['name'] for tc in tool_calls]}")
+                    print(f"🔧 Tool calls detected: {len(tool_calls)}")
+                elif '"tool_calls"' in response and response.lstrip().startswith(("{", "```json", "JSON\n")):
+                    raise HTTPException(502, "Gemini returned malformed tool-call JSON")
+                elif request.tool_choice == "required" or isinstance(request.tool_choice, dict):
+                    raise HTTPException(502, "Gemini did not return the required tool call")
             
             # Build response message
             msg = {"role": "assistant"}
@@ -707,7 +757,7 @@ async def chat_completions(request: ChatRequest):
                 msg["content"] = response
             
             result = {
-                "id": f"chatcmpl-{int(time.time())}",
+                "id": f"chatcmpl-{uuid4().hex}",
                 "object": "chat.completion",
                 "created": int(time.time()),
                 "model": request.model or "gemini-pro",
@@ -717,12 +767,21 @@ async def chat_completions(request: ChatRequest):
                     "finish_reason": finish_reason
                 }],
                 "usage": {
-                    "prompt_tokens": len(conversation) // 4,
+                    "prompt_tokens": input_chars // 4,
                     "completion_tokens": len(response) // 4,
-                    "total_tokens": (len(conversation) + len(response)) // 4
+                    "total_tokens": input_chars // 4 + len(response) // 4
                 }
             }
             
+            session.marker = await page_marker(page)
+            assistant = normalize_message(Message(**msg), chat_only)
+            session.sync.commit(plan, message_fingerprint(assistant) if assistant else None,
+                                catalog, input_chars + len(response))
+            session.tool_policy = fingerprint([sorted(tool.function.name for tool in active_tools), request.tool_choice])
+            if active_tools:
+                session.tool_definitions = {tool.function.name: tool.function.model_dump(exclude_none=True)
+                                            for tool in request.tools or active_tools}
+
             # Handle streaming
             if request.stream:
                 async def generate():
@@ -811,15 +870,32 @@ async def chat_completions(request: ChatRequest):
                         }]
                     }
                     yield f"data: {json.dumps(done_chunk)}\n\n"
+                    if request.stream_options and request.stream_options.get("include_usage"):
+                        usage_chunk = {"id": chunk_id, "object": "chat.completion.chunk",
+                                       "created": created, "model": model, "choices": [], "usage": result["usage"]}
+                        yield f"data: {json.dumps(usage_chunk)}\n\n"
                     yield "data: [DONE]\n\n"
                 
                 return StreamingResponse(generate(), media_type="text/event-stream")
             
             return result
             
+        except (HTTPException, GuardStopped):
+            raise
         except Exception as e:
-            print(f"❌ Error: {str(e)}")
-            raise HTTPException(500, str(e))
+            if request_guard.limit is not None or stop_on_failure:
+                reason = "response_timeout_possible_usage_limit" if isinstance(e, TimeoutError) else "bridge_" + type(e).__name__
+                request_guard.stop(reason)
+            print(f"❌ Gemini request failed: {type(e).__name__}")
+            session.sync.invalidate()
+            session.marker = None
+            if session.page is not None and not session.page.is_closed():
+                try:
+                    await session.page.close()
+                except Exception:
+                    pass
+            session.page = None
+            raise HTTPException(502, "Gemini request failed; the context will be rebuilt on the next request")
 
 
 @app.get("/v1/models")
@@ -827,16 +903,21 @@ async def list_models():
     return {
         "object": "list",
         "data": [
-            {"id": "gemini-pro", "object": "model", "created": int(time.time()), "owned_by": "google"},
-            {"id": "gpt-4", "object": "model", "created": int(time.time()), "owned_by": "google"},
-            {"id": "gpt-4o", "object": "model", "created": int(time.time()), "owned_by": "google"},
+            {"id": TOOLS_MODEL, "object": "model", "created": int(time.time()), "owned_by": "google"},
+            {"id": CHAT_MODEL, "object": "model", "created": int(time.time()), "owned_by": "google"},
         ]
     }
 
 
+@app.get("/v1/request-budget")
+async def request_budget():
+    return request_guard.status()
+
+
 @app.get("/health")
 async def health():
-    return {"status": "ready" if is_ready else "initializing", "sessions": len(session_pages)}
+    return {"status": "ready" if is_ready else "initializing",
+            "sessions": sum(session.page is not None for session in browser_sessions.values())}
 
 
 @app.post("/reset")
@@ -847,21 +928,23 @@ async def reset():
 
 @app.delete("/v1/sessions/{session_id}")
 async def delete_session(session_id: str):
-    if session_id in session_pages:
-        try:
-            await session_pages[session_id].close()
-        except:
-            pass
-        del session_pages[session_id]
-        if session_id in page_locks:
-            del page_locks[session_id]
+    if session_id not in browser_sessions:
+        raise HTTPException(404, "Session not found")
+    async with session_scope(session_id) as session:
+        if session.page is None:
+            raise HTTPException(404, "Session not found")
+        if not session.page.is_closed():
+            await session.page.close()
+        session.page = None
+        session.marker = None
+        session.sync = ConversationSync()
         return {"status": "deleted", "session_id": session_id}
-    raise HTTPException(404, "Session not found")
 
 
 @app.get("/v1/sessions")
 async def list_sessions():
-    return {"sessions": list(session_pages.keys()), "count": len(session_pages)}
+    keys = [key for key, session in browser_sessions.items() if session.page is not None]
+    return {"sessions": keys, "count": len(keys)}
 
 
 @app.on_event("startup")
@@ -875,13 +958,18 @@ async def startup():
 
 @app.on_event("shutdown")
 async def shutdown():
-    global context, playwright_instance
-    for page in session_pages.values():
+    global context, playwright_instance, is_ready
+    is_ready = False
+    for session in browser_sessions.values():
         try:
-            await page.close()
-        except:
+            if session.page and not session.page.is_closed():
+                await session.page.close()
+        except Exception:
             pass
-    if context:
-        await context.close()
-    if playwright_instance:
-        await playwright_instance.stop()
+    browser_sessions.clear()
+    try:
+        if context:
+            await context.close()
+    finally:
+        if playwright_instance:
+            await playwright_instance.stop()

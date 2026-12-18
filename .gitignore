@@ -22,9 +22,14 @@ wheels/
 MANIFEST
 
 # Virtual Environment
+.venv/
 venv/
 env/
 ENV/
+
+# Local debug artifacts
+last_conversation.txt
+big_prompt_backup.txt
 
 # IDE
 .vscode/
