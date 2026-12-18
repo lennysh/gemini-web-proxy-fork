@@ -1,0 +1,19 @@
+# Podman Quadlet (rootless): copy to ~/.config/containers/systemd/ then
+#   systemctl --user daemon-reload && systemctl --user start gemini-web-proxy
+# Requires the image (./run-container.sh build) and a completed login (./run-container.sh login).
+# For start at boot without a login session: loginctl enable-linger $USER
+[Unit]
+Description=Gemini Web Proxy
+After=network-online.target
+
+[Container]
+Image=localhost/gemini-web-proxy:latest
+ContainerName=gemini-proxy
+Volume=gemini-profile:/root/.gemini-service
+PublishPort=127.0.0.1:8080:8080
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

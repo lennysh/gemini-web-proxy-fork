@@ -29,6 +29,11 @@ A local browser automation proxy that exposes Gemini's web interface as an OpenA
 
 ## Installation
 
+> **Python version:** the pinned dependencies (pydantic 2.9, greenlet) do not build
+> on Python 3.14 (greenlet and pydantic-core fail to build). If your system Python is that new, use Python 3.12 for a
+> direct install, for example `uv venv --python 3.12 venv && source venv/bin/activate`,
+> or use the container, which brings its own Python.
+
 ### Quick Setup (Recommended)
 
 ```bash
@@ -282,6 +287,15 @@ curl http://127.0.0.1:8080/health
 The volume holds your signed-in Google session; treat it like a credential. The
 offline checks run in the image with
 `podman run --rm gemini-web-proxy python -m unittest discover -s checks -p '*_checks.py'`.
+
+### Helper Script, Compose and Quadlet
+
+`./run-container.sh build|login|start|stop|logs|status` wraps the commands above
+(set `GEMINI_HOST_PORT` to publish on another loopback port). Alternatives:
+
+- `compose.yaml`: `podman compose up -d` (after the one-time `./run-container.sh login`).
+- `deploy/gemini-web-proxy.container`: a rootless Podman Quadlet unit for systemd
+  auto-start; copy it to `~/.config/containers/systemd/` and see the comments in the file.
 
 ## Features
 
