@@ -250,6 +250,39 @@ It did not call GitHub/AWS resource APIs, validate every tool, or test the user'
 other plugins. A tool run normally needs a model request to choose tools and
 another model request to read their results.
 
+## Running in a Container (Podman)
+
+```bash
+podman build -t gemini-web-proxy -f Containerfile .
+```
+
+The image bundles Chromium (base image version must match the `playwright` pin in
+`requirements.txt`) and sets `GEMINI_HOST=0.0.0.0` so the published port is
+reachable; `GEMINI_HOST`/`GEMINI_PORT` can be overridden. Always publish the port
+on loopback only, and keep the login profile in a named volume:
+
+```bash
+# One-time Google login: needs a visible browser, so share your X11/XWayland display
+# (verified on Fedora/XWayland; use -p 127.0.0.1:18080:8080 if 8080 is taken)
+podman run --rm -it --name gemini-login \
+  --hostname "$(hostname)" -e DISPLAY -e XAUTHORITY=/tmp/.Xauthority \
+  -v "$XAUTHORITY":/tmp/.Xauthority:ro -v /tmp/.X11-unix:/tmp/.X11-unix \
+  --security-opt label=disable \
+  -v gemini-profile:/root/.gemini-service \
+  -p 127.0.0.1:8080:8080 gemini-web-proxy
+# After "Login saved", stop it with Ctrl+C.
+
+# Normal (headless) use
+podman run -d --name gemini-proxy --restart unless-stopped \
+  -v gemini-profile:/root/.gemini-service \
+  -p 127.0.0.1:8080:8080 gemini-web-proxy
+curl http://127.0.0.1:8080/health
+```
+
+The volume holds your signed-in Google session; treat it like a credential. The
+offline checks run in the image with
+`podman run --rm gemini-web-proxy python -m unittest discover -s checks -p '*_checks.py'`.
+
 ## Features
 
 - **Google Login**: Uses the browser session instead of a Google API key

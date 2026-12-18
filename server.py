@@ -40,6 +40,7 @@ context: BrowserContext = None
 playwright_instance = None
 is_ready = False
 model_request_lock = asyncio.Lock()
+reconnect_lock = asyncio.Lock()
 send_stage = "idle"
 last_ui_probe = {}
 stop_on_failure = os.environ.get("GEMINI_STOP_ON_ERROR", "0") == "1"
@@ -93,6 +94,7 @@ class ChatRequest(BaseModel):
     tool_choice: Optional[Any] = None
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
+    max_completion_tokens: Optional[int] = None
     top_p: Optional[float] = None
     session_id: Optional[str] = None
     reset_session: bool = False
@@ -640,9 +642,50 @@ async def chat_completions(request: ChatRequest, http_request: Request = None):
             raise
 
 
-async def guarded_chat_completions(request: ChatRequest, http_request: Request = None):
-    if not is_ready:
+async def browser_alive() -> bool:
+    if context is None:
+        return False
+    try:
+        await asyncio.wait_for(context.cookies("https://gemini.google.com"), timeout=5)
+        return True
+    except Exception:
+        return False
+
+
+async def ensure_ready() -> None:
+    """Relaunch a dropped Chromium context instead of failing every later request."""
+    global context, playwright_instance, is_ready
+    if is_ready and await browser_alive():
+        return
+    if not is_ready and context is None and playwright_instance is None:
         raise HTTPException(503, "Service initializing...")
+    async with reconnect_lock:
+        if is_ready and await browser_alive():
+            return
+        if not LOGIN_FLAG.exists():
+            raise HTTPException(503, "Gemini login expired; restart the proxy to log in again")
+        print("🔄 Gemini browser is gone, relaunching...", flush=True)
+        is_ready = False
+        for session in browser_sessions.values():
+            session.page = None
+            session.marker = None
+            session.sync.invalidate()
+        for closer in (lambda: context.close(), lambda: playwright_instance.stop()):
+            try:
+                await closer()
+            except Exception:
+                pass
+        context = playwright_instance = None
+        try:
+            await init_browser()
+        except Exception as error:
+            raise HTTPException(503, "Could not relaunch the Gemini browser") from error
+        if not is_ready:
+            raise HTTPException(503, "Could not relaunch the Gemini browser")
+
+
+async def guarded_chat_completions(request: ChatRequest, http_request: Request = None):
+    await ensure_ready()
     if not request.messages:
         raise HTTPException(400, "Messages required")
     chat_only = request.model == CHAT_MODEL

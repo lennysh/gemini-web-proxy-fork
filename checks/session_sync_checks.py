@@ -39,6 +39,9 @@ class FakeBrowser:
     def __init__(self):
         self.pages = []
 
+    async def cookies(self, *urls):
+        return []
+
     async def new_page(self):
         page = FakePage()
         self.pages.append(page)

@@ -1,3 +1,4 @@
+import os
 import sys
 import uvicorn
 
@@ -7,7 +8,9 @@ if __name__ == "__main__":
             stream.reconfigure(encoding="utf-8", errors="replace")
     uvicorn.run(
         "server:app",
-        host="127.0.0.1",
-        port=8080,
+        # Loopback by default; the container image sets GEMINI_HOST=0.0.0.0
+        # (publish the port to 127.0.0.1 only on the host).
+        host=os.environ.get("GEMINI_HOST", "127.0.0.1"),
+        port=int(os.environ.get("GEMINI_PORT", "8080")),
         log_level="info"
     )
